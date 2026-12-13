@@ -498,6 +498,19 @@ func (r *promptRun) runOneTurn(ctx context.Context) (bool, error) {
 	var messageStarted bool
 	var assistantMsg Message
 	var stopReason llm.StopReason
+	turnEnded := false
+	endTurn := func() {
+		if turnEnded {
+			return
+		}
+		turnEnded = true
+		r.emit(TurnEndEvent{
+			Turn: r.turn, Usage: turnUsage, Provider: provider.Name(), Model: modelID, StopReason: stopReason,
+		})
+	}
+	// A failed call still ends its turn with any usage observed before the
+	// failure. Successful calls emit at the existing post-transcript seam.
+	defer endTurn()
 
 	for ev := range stream.Events {
 		switch e := ev.(type) {
@@ -547,15 +560,20 @@ func (r *promptRun) runOneTurn(ctx context.Context) (bool, error) {
 				ServerHint: e.ServerHint,
 			})
 		case llm.UsageEvent:
-			// At most one per stream (llm v0.14.0 contract); stamped onto the
+			// At most one per stream (llm v0.15.0 contract); stamped onto the
 			// turn's last assistant message below.
-			turnUsage = &Usage{InputTokens: e.InputTokens, OutputTokens: e.OutputTokens}
+			turnUsage = &Usage{
+				InputTokens: e.InputTokens, CacheReadTokens: e.CacheReadTokens, CacheWriteTokens: e.CacheWriteTokens,
+				OutputTokens: e.OutputTokens, ThinkingTokens: e.ThinkingTokens, PromptTokens: e.PromptTokens,
+			}
 		case llm.MessageEndEvent:
 			stopReason = e.StopReason
 			if assistantText.Len() > 0 || len(textThoughtSignature) > 0 {
 				assistantMsg = NewTextWithSignature("assistant", assistantText.String(), textThoughtSignature)
 			}
-			r.emit(MessageEndEvent{Message: assistantMsg})
+			r.emit(MessageEndEvent{
+				Message: assistantMsg, Usage: turnUsage, Provider: provider.Name(), Model: modelID, StopReason: stopReason,
+			})
 		}
 	}
 
@@ -587,7 +605,7 @@ func (r *promptRun) runOneTurn(ctx context.Context) (bool, error) {
 		}
 	}
 
-	r.emit(TurnEndEvent{Turn: r.turn})
+	endTurn()
 
 	hadToolCalls := len(toolCalls) > 0
 	if hadToolCalls {

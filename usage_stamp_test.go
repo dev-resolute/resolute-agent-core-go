@@ -3,6 +3,7 @@ package resolute
 import (
 	"bytes"
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/dev-resolute/resolute-llm-go"
@@ -49,6 +50,211 @@ func TestMessageUsageAbsentYieldsNil(t *testing.T) {
 		if got := m.Usage(); got != nil {
 			t.Errorf("Usage() on %s body = %+v, want nil", m.Type, got)
 		}
+	}
+}
+
+func TestTurnEndCarriesLosslessUsageAndStopReason(t *testing.T) {
+	t.Parallel()
+
+	wantUsage := Usage{
+		InputTokens: 70, CacheReadTokens: 20, CacheWriteTokens: 10,
+		OutputTokens: 30, ThinkingTokens: 20, PromptTokens: 100,
+	}
+	tests := []struct {
+		name           string
+		emit           func(chan<- llm.LLMEvent)
+		wantErr        bool
+		wantMessageEnd bool
+		wantStop       llm.StopReason
+	}{
+		{
+			name: "completed text message",
+			emit: func(events chan<- llm.LLMEvent) {
+				events <- llm.TextDeltaEvent{Delta: "answer"}
+				events <- llm.UsageEvent(wantUsageEvent(wantUsage))
+				events <- llm.MessageEndEvent{StopReason: llm.StopReasonStop}
+			},
+			wantMessageEnd: true,
+			wantStop:       llm.StopReasonStop,
+		},
+		{
+			name: "empty completed message retains usage",
+			emit: func(events chan<- llm.LLMEvent) {
+				events <- llm.UsageEvent(wantUsageEvent(wantUsage))
+				events <- llm.MessageEndEvent{StopReason: llm.StopReasonStop}
+			},
+			wantMessageEnd: true,
+			wantStop:       llm.StopReasonStop,
+		},
+		{
+			name: "failed call retains observed usage on turn end",
+			emit: func(events chan<- llm.LLMEvent) {
+				events <- llm.UsageEvent(wantUsageEvent(wantUsage))
+				events <- llm.LLMErrorEvent{Error: errors.New("provider failed")}
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			provider := &loopProvider{emit: func(_ int, _ llm.LLMRequest, events chan<- llm.LLMEvent) {
+				tt.emit(events)
+			}}
+			a, err := NewAgent(AgentConfig{Providers: []llm.LLMProvider{provider}, DefaultModel: "test/model"})
+			if err != nil {
+				t.Fatalf("NewAgent: %v", err)
+			}
+			stream, err := a.Prompt(context.Background(), NewText("user", "go"), PromptOpts{})
+			if err != nil {
+				t.Fatalf("Prompt: %v", err)
+			}
+			events, result := drain(t, stream)
+			if (result.Err != nil) != tt.wantErr {
+				t.Fatalf("result.Err = %v, want error: %v", result.Err, tt.wantErr)
+			}
+
+			var turnEnds []TurnEndEvent
+			var messageEnds []MessageEndEvent
+			for _, event := range events {
+				switch e := event.(type) {
+				case TurnEndEvent:
+					turnEnds = append(turnEnds, e)
+				case MessageEndEvent:
+					messageEnds = append(messageEnds, e)
+				}
+			}
+			if len(turnEnds) != 1 {
+				t.Fatalf("TurnEndEvents = %d, want 1", len(turnEnds))
+			}
+			turnEnd := turnEnds[0]
+			if turnEnd.Usage == nil || *turnEnd.Usage != wantUsage {
+				t.Errorf("TurnEndEvent.Usage = %+v, want %+v", turnEnd.Usage, wantUsage)
+			}
+			if turnEnd.Provider != "test" || turnEnd.Model != "model" || turnEnd.StopReason != tt.wantStop {
+				t.Errorf("TurnEndEvent metadata = {%q %q %q}, want {test model %q}", turnEnd.Provider, turnEnd.Model, turnEnd.StopReason, tt.wantStop)
+			}
+
+			wantMessageEnds := 0
+			if tt.wantMessageEnd {
+				wantMessageEnds = 1
+			}
+			if len(messageEnds) != wantMessageEnds {
+				t.Fatalf("MessageEndEvents = %d, want %d", len(messageEnds), wantMessageEnds)
+			}
+			if tt.wantMessageEnd {
+				messageEnd := messageEnds[0]
+				if messageEnd.Usage == nil || *messageEnd.Usage != wantUsage {
+					t.Errorf("MessageEndEvent.Usage = %+v, want %+v", messageEnd.Usage, wantUsage)
+				}
+				if messageEnd.Provider != "test" || messageEnd.Model != "model" || messageEnd.StopReason != tt.wantStop {
+					t.Errorf("MessageEndEvent metadata = {%q %q %q}, want {test model %q}", messageEnd.Provider, messageEnd.Model, messageEnd.StopReason, tt.wantStop)
+				}
+			}
+		})
+	}
+}
+
+func TestToolOnlyTurnStillReportsUsage(t *testing.T) {
+	t.Parallel()
+
+	want := Usage{
+		InputTokens: 70, CacheReadTokens: 20, CacheWriteTokens: 10,
+		OutputTokens: 30, ThinkingTokens: 20, PromptTokens: 100,
+	}
+	provider := &loopProvider{emit: func(_ int, _ llm.LLMRequest, events chan<- llm.LLMEvent) {
+		events <- llm.ToolCallEndEvent{CallID: "c1", ToolName: "echo", Args: echoArgs("ping")}
+		events <- llm.UsageEvent(wantUsageEvent(want))
+		events <- llm.MessageEndEvent{StopReason: llm.StopReasonToolUse}
+	}}
+	echo := NewTool(Tool[echoParams]{
+		Name: "echo", Description: "echo",
+		Execute: func(_ context.Context, _ echoParams) (ToolResult, error) {
+			return ToolResult{Content: "ok"}, nil
+		},
+	})
+	a, err := NewAgent(AgentConfig{
+		Providers: []llm.LLMProvider{provider}, DefaultModel: "test/model", Tools: []RegisteredTool{echo},
+		Hooks: Hooks{ShouldStopAfterTurn: func(context.Context, AfterTurnCtx) bool { return true }},
+	})
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+	stream, err := a.Prompt(context.Background(), NewText("user", "go"), PromptOpts{})
+	if err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	events, result := drain(t, stream)
+	if result.Err != nil {
+		t.Fatalf("result.Err = %v, want nil", result.Err)
+	}
+
+	var turnEnd *TurnEndEvent
+	var messageEnd *MessageEndEvent
+	for _, event := range events {
+		switch e := event.(type) {
+		case TurnEndEvent:
+			turnEnd = &e
+		case MessageEndEvent:
+			messageEnd = &e
+		}
+	}
+	if turnEnd == nil || turnEnd.Usage == nil || *turnEnd.Usage != want {
+		t.Errorf("TurnEndEvent = %+v, want usage %+v", turnEnd, want)
+	}
+	if messageEnd == nil || messageEnd.Usage == nil || *messageEnd.Usage != want {
+		t.Errorf("MessageEndEvent = %+v, want usage %+v", messageEnd, want)
+	}
+	if turnEnd != nil && (turnEnd.Provider != "test" || turnEnd.Model != "model" || turnEnd.StopReason != llm.StopReasonToolUse) {
+		t.Errorf("TurnEndEvent metadata = {%q %q %q}, want {test model toolUse}", turnEnd.Provider, turnEnd.Model, turnEnd.StopReason)
+	}
+	if messageEnd != nil && (messageEnd.Provider != "test" || messageEnd.Model != "model" || messageEnd.StopReason != llm.StopReasonToolUse) {
+		t.Errorf("MessageEndEvent metadata = {%q %q %q}, want {test model toolUse}", messageEnd.Provider, messageEnd.Model, messageEnd.StopReason)
+	}
+
+	for _, m := range result.Messages {
+		if m.Type == "tool_call" {
+			if got := m.Usage(); got == nil || *got != want {
+				t.Errorf("tool_call Usage() = %+v, want %+v", got, want)
+			}
+		}
+	}
+}
+
+func TestCompactionUsesLosslessUsage(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	session, sid := buildCompactableSession(t)
+	want := Usage{
+		InputTokens: 70, CacheReadTokens: 20, CacheWriteTokens: 10,
+		OutputTokens: 30, ThinkingTokens: 20, PromptTokens: 100,
+	}
+	usage := wantUsageEvent(want)
+	provider := &usageEmittingProvider{
+		texts:  []string{"## Goal\nsummarized"},
+		usages: []*llm.UsageEvent{&usage},
+	}
+	agent, err := NewAgent(AgentConfig{
+		Providers: []llm.LLMProvider{provider}, DefaultModel: "test/model",
+		Session: session, KeepRecentTokens: 50,
+	})
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+	result, err := agent.Compact(ctx, CompactOpts{SessionID: sid})
+	if err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	if result.Summary.Usage == nil || *result.Summary.Usage != want {
+		t.Errorf("BranchSummary.Usage = %+v, want %+v", result.Summary.Usage, want)
+	}
+}
+
+func wantUsageEvent(u Usage) llm.UsageEvent {
+	return llm.UsageEvent{
+		InputTokens: u.InputTokens, CacheReadTokens: u.CacheReadTokens, CacheWriteTokens: u.CacheWriteTokens,
+		OutputTokens: u.OutputTokens, ThinkingTokens: u.ThinkingTokens, PromptTokens: u.PromptTokens,
 	}
 }
 
