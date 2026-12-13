@@ -17,10 +17,15 @@ type SessionMeta struct {
 
 // Usage records provider token usage for the LLM call(s) that produced an
 // artifact. Values are sums when multiple calls contributed (split-turn
-// compaction runs two).
+// compaction runs two). PromptTokens is pre-cache-subtraction occupancy;
+// OutputTokens excludes ThinkingTokens.
 type Usage struct {
-	InputTokens  int `json:"inputTokens"`
-	OutputTokens int `json:"outputTokens"`
+	InputTokens      int `json:"inputTokens"`
+	CacheReadTokens  int `json:"cacheReadTokens"`
+	CacheWriteTokens int `json:"cacheWriteTokens"`
+	OutputTokens     int `json:"outputTokens"`
+	ThinkingTokens   int `json:"thinkingTokens"`
+	PromptTokens     int `json:"promptTokens"`
 }
 
 // BranchSummary is a persisted compaction artifact.
