@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/dev-resolute/resolute-llm-go"
 )
@@ -152,6 +153,104 @@ func TestTurnEndCarriesLosslessUsageAndStopReason(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestTurnLifecycleEventsWaitForBlockedConsumer(t *testing.T) {
+	t.Parallel()
+	want := Usage{InputTokens: 10, CacheReadTokens: 20, CacheWriteTokens: 30, OutputTokens: 40, ThinkingTokens: 50, PromptTokens: 60}
+	provider := &loopProvider{emit: func(_ int, _ llm.LLMRequest, events chan<- llm.LLMEvent) {
+		events <- llm.UsageEvent(wantUsageEvent(want))
+		events <- llm.MessageEndEvent{StopReason: llm.StopReasonStop}
+	}}
+	a, err := NewAgent(AgentConfig{
+		Providers: []llm.LLMProvider{provider}, DefaultModel: "test/model", EventBufferSize: 1,
+	})
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+	stream, err := a.Prompt(context.Background(), NewText("user", "go"), PromptOpts{})
+	if err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	var first AgentEvent
+	for event := range stream.Events {
+		if _, ok := event.(TurnStartEvent); ok {
+			first = event
+			break
+		}
+	}
+	if first == nil {
+		t.Fatal("stream closed before TurnStartEvent")
+	}
+
+	// Leave the one-slot consumer buffer occupied beyond the legacy 100 ms
+	// drop window. TurnEndEvent must wait for the consumer, not disappear.
+	time.Sleep(250 * time.Millisecond)
+	events := []AgentEvent{first}
+	for event := range stream.Events {
+		events = append(events, event)
+	}
+	if result := <-stream.Done; result.Err != nil {
+		t.Fatalf("PromptResult.Err = %v", result.Err)
+	}
+	var starts, ends int
+	for _, event := range events {
+		switch e := event.(type) {
+		case TurnStartEvent:
+			starts++
+		case TurnEndEvent:
+			ends++
+			if e.Usage == nil || *e.Usage != want {
+				t.Errorf("TurnEndEvent.Usage = %+v, want %+v", e.Usage, want)
+			}
+		}
+	}
+	if starts != 1 || ends != 1 {
+		t.Fatalf("turn lifecycle events = %d starts / %d ends, want exactly one pair", starts, ends)
+	}
+}
+
+func TestCancellationImmediatelyAfterTurnStartEmitsTurnEnd(t *testing.T) {
+	t.Parallel()
+	provider := &loopProvider{emit: func(_ int, _ llm.LLMRequest, events chan<- llm.LLMEvent) {
+		events <- llm.MessageEndEvent{StopReason: llm.StopReasonStop}
+	}}
+	a, err := NewAgent(AgentConfig{Providers: []llm.LLMProvider{provider}, DefaultModel: "test/model"})
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	run := &promptRun{agent: a, events: make(chan AgentEvent)}
+	returned := make(chan error, 1)
+	go func() {
+		_, err := run.runOneTurn(ctx)
+		returned <- err
+	}()
+	// Cancel while the unbuffered start delivery is blocked. Once received,
+	// runOneTurn reaches its immediate ctx check before provider resolution.
+	cancel()
+	first := <-run.events
+	if _, ok := first.(TurnStartEvent); !ok {
+		t.Fatalf("first event = %T, want TurnStartEvent", first)
+	}
+	var end TurnEndEvent
+	select {
+	case event := <-run.events:
+		var ok bool
+		end, ok = event.(TurnEndEvent)
+		if !ok {
+			t.Fatalf("event after cancellation = %T, want TurnEndEvent", event)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no TurnEndEvent after cancellation immediately after turn start")
+	}
+	if err := <-returned; !errors.Is(err, context.Canceled) {
+		t.Fatalf("runOneTurn error = %v, want context.Canceled", err)
+	}
+	if end.Usage != nil || end.Provider != "" || end.Model != "" || end.StopReason != llm.StopReasonUnknown {
+		t.Fatalf("cancelled TurnEndEvent = %+v, want unknown metadata and nil usage", end)
 	}
 }
 

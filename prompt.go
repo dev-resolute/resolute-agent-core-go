@@ -166,6 +166,20 @@ func (r *promptRun) emit(ev AgentEvent) {
 	r.mu.Unlock()
 	select {
 	case r.events <- ev:
+		return
+	default:
+	}
+	switch ev.(type) {
+	case TurnStartEvent, TurnEndEvent:
+		// Turn lifecycle is durable execution truth for downstream consumers.
+		// Wait for a blocked consumer rather than dropping an unmatched half.
+		r.events <- ev
+		return
+	default:
+		// Other events remain lossy to avoid blocking the agent indefinitely.
+	}
+	select {
+	case r.events <- ev:
 	case <-time.After(100 * time.Millisecond):
 		// Drop event if buffer is full to avoid blocking.
 	}
@@ -390,7 +404,25 @@ func (r *promptRun) loop(ctx context.Context) {
 func (r *promptRun) runOneTurn(ctx context.Context) (bool, error) {
 	r.setPhase(PhaseWaitingLLM)
 	r.turn++
-	r.emit(TurnStartEvent{Turn: r.turn})
+	turn := r.turn
+	var providerName, modelID string
+	var err error
+	var turnUsage *Usage
+	var stopReason llm.StopReason
+	turnEnded := false
+	endTurn := func() {
+		if turnEnded {
+			return
+		}
+		turnEnded = true
+		r.emit(TurnEndEvent{
+			Turn: turn, Usage: turnUsage, Provider: providerName, Model: modelID, StopReason: stopReason,
+		})
+	}
+	// Install the finalizer before start delivery and every failure seam,
+	// including cancellation immediately after the start event.
+	defer endTurn()
+	r.emit(TurnStartEvent{Turn: turn})
 
 	if ctx.Err() != nil {
 		return false, context.Cause(ctx)
@@ -404,7 +436,7 @@ func (r *promptRun) runOneTurn(ctx context.Context) (bool, error) {
 	if modelRef == "" {
 		modelRef = snap.model
 	}
-	providerName, modelID, err := parseModelRef(modelRef)
+	providerName, modelID, err = parseModelRef(modelRef)
 	if err != nil {
 		return false, err
 	}
@@ -490,27 +522,12 @@ func (r *promptRun) runOneTurn(ctx context.Context) (bool, error) {
 
 	var toolCalls []llm.ToolCallContent
 	var assistantText strings.Builder
-	var turnUsage *Usage
 	// textThoughtSignature retains the last non-empty signature seen on text
 	// deltas: providers attach it to a single delta of the part (possibly one
 	// with an empty Delta), not to every delta.
 	var textThoughtSignature []byte
 	var messageStarted bool
 	var assistantMsg Message
-	var stopReason llm.StopReason
-	turnEnded := false
-	endTurn := func() {
-		if turnEnded {
-			return
-		}
-		turnEnded = true
-		r.emit(TurnEndEvent{
-			Turn: r.turn, Usage: turnUsage, Provider: provider.Name(), Model: modelID, StopReason: stopReason,
-		})
-	}
-	// A failed call still ends its turn with any usage observed before the
-	// failure. Successful calls emit at the existing post-transcript seam.
-	defer endTurn()
 
 	for ev := range stream.Events {
 		switch e := ev.(type) {
