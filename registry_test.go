@@ -32,7 +32,7 @@ func TestRegistryResolvesNamedCompatProviders(t *testing.T) {
 
 	a, err := NewAgent(AgentConfig{
 		Providers:    []llm.LLMProvider{mock.New("gemini"), xai, mistral, qwen, zai},
-		DefaultModel: "gemini/gemini-2.5-flash",
+		DefaultModel: "gemini/gemini-3.8-flash",
 	})
 	if err != nil {
 		t.Fatalf("NewAgent: %v", err)
@@ -43,7 +43,7 @@ func TestRegistryResolvesNamedCompatProviders(t *testing.T) {
 		wantProvider string
 		wantModel    string
 	}{
-		{ref: "gemini/gemini-2.5-flash", wantProvider: "gemini", wantModel: "gemini-2.5-flash"},
+		{ref: "gemini/gemini-3.8-flash", wantProvider: "gemini", wantModel: "gemini-3.8-flash"},
 		{ref: "xai/grok-4", wantProvider: "xai", wantModel: "grok-4"},
 		{ref: "mistral/mistral-large-latest", wantProvider: "mistral", wantModel: "mistral-large-latest"},
 		{ref: "qwen/qwen-plus", wantProvider: "qwen", wantModel: "qwen-plus"},

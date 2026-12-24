@@ -11,7 +11,7 @@ import (
 	"github.com/dev-resolute/resolute-llm-go/gemini"
 )
 
-const testModel = "gemini/gemini-2.5-flash"
+const testModel = "gemini/gemini-3.8-flash"
 
 // Opts carries options for NewAgent.
 type Opts struct {
