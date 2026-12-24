@@ -1,5 +1,7 @@
 package resolute
 
+import "github.com/dev-resolute/resolute-llm-go"
+
 // AgentEvent is a sealed interface for every event that flows on Run.Events.
 type AgentEvent interface {
 	isAgentEvent()
@@ -24,7 +26,13 @@ type MessageStartEvent struct {
 func (MessageStartEvent) isAgentEvent() {}
 
 // MessageEndEvent signals the end of a message.
-type MessageEndEvent struct{ Message Message }
+type MessageEndEvent struct {
+	Message    Message
+	Usage      *Usage
+	Provider   string
+	Model      string
+	StopReason llm.StopReason
+}
 
 func (MessageEndEvent) isAgentEvent() {}
 
@@ -34,7 +42,13 @@ type TurnStartEvent struct{ Turn int }
 func (TurnStartEvent) isAgentEvent() {}
 
 // TurnEndEvent signals the end of an agent turn.
-type TurnEndEvent struct{ Turn int }
+type TurnEndEvent struct {
+	Turn       int
+	Usage      *Usage
+	Provider   string
+	Model      string
+	StopReason llm.StopReason
+}
 
 func (TurnEndEvent) isAgentEvent() {}
 

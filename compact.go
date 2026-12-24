@@ -490,8 +490,12 @@ func combineUsage(a, b *Usage) *Usage {
 		return a
 	}
 	return &Usage{
-		InputTokens:  a.InputTokens + b.InputTokens,
-		OutputTokens: a.OutputTokens + b.OutputTokens,
+		InputTokens:      a.InputTokens + b.InputTokens,
+		CacheReadTokens:  a.CacheReadTokens + b.CacheReadTokens,
+		CacheWriteTokens: a.CacheWriteTokens + b.CacheWriteTokens,
+		OutputTokens:     a.OutputTokens + b.OutputTokens,
+		ThinkingTokens:   a.ThinkingTokens + b.ThinkingTokens,
+		PromptTokens:     a.PromptTokens + b.PromptTokens,
 	}
 }
 
@@ -581,7 +585,11 @@ func (a *Agent) summarizeOnce(ctx context.Context, provider llm.LLMProvider, mod
 				usage = &Usage{}
 			}
 			usage.InputTokens += e.InputTokens
+			usage.CacheReadTokens += e.CacheReadTokens
+			usage.CacheWriteTokens += e.CacheWriteTokens
 			usage.OutputTokens += e.OutputTokens
+			usage.ThinkingTokens += e.ThinkingTokens
+			usage.PromptTokens += e.PromptTokens
 		case llm.MessageEndEvent:
 			stop = e.StopReason
 		}
