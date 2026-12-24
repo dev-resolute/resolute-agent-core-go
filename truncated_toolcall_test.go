@@ -3,7 +3,11 @@ package resolute
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/dev-resolute/resolute-llm-go"
 )
@@ -185,5 +189,203 @@ func TestLengthTruncatedToolCallsFailWithoutExecuting(t *testing.T) {
 	}
 	if !sawEnd {
 		t.Fatal("no agent-level ToolCallEndEvent observed for c1")
+	}
+}
+
+// TestToolCallsWithBrokenArgumentsAreRefused covers providers that pass on
+// arguments that aren't JSON, such as ones that were cut off. Only that call
+// fails, and the model sees both the call and why it wasn't executed.
+func TestToolCallsWithBrokenArgumentsAreRefused(t *testing.T) {
+	t.Parallel()
+
+	const refused = "tool call was not executed: its arguments are not valid JSON"
+	const lengthStop = "the response hit the output token limit"
+	tests := []struct {
+		name       string
+		args       string
+		stopReason llm.StopReason
+		wantResult string
+		wantRuns   int
+	}{
+		{name: "cut off, no reason given", args: `{"value": "cu`, stopReason: llm.StopReasonToolUse, wantResult: refused, wantRuns: 1},
+		{name: "cut off by the output limit", args: `{"value": "cu`, stopReason: llm.StopReasonLength, wantResult: lengthStop},
+		{name: "not JSON at all", args: `value=cu`, stopReason: llm.StopReasonToolUse, wantResult: refused, wantRuns: 1},
+		{name: "two values", args: `{"value":"a"}{"value":"b"}`, stopReason: llm.StopReasonToolUse, wantResult: refused, wantRuns: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			// given a turn with a broken call beside a good one
+			provider := &loopProvider{emit: func(call int, req llm.LLMRequest, events chan<- llm.LLMEvent) {
+				if call == 1 {
+					events <- llm.ToolCallEndEvent{CallID: "broken", ToolName: "echo", Args: json.RawMessage(tt.args)}
+					events <- llm.ToolCallEndEvent{CallID: "good", ToolName: "echo", Args: echoArgs("hi")}
+					events <- llm.MessageEndEvent{StopReason: tt.stopReason}
+					return
+				}
+				events <- llm.TextDeltaEvent{Delta: "done"}
+				events <- llm.MessageEndEvent{StopReason: llm.StopReasonStop}
+			}}
+			var ran atomic.Int32
+			echo := NewDynamicTool("echo", "echo", json.RawMessage(`{"type":"object"}`),
+				func(context.Context, string, json.RawMessage) (ToolResult, error) {
+					ran.Add(1)
+					return ToolResult{Content: "echoed"}, nil
+				})
+			a, err := NewAgent(AgentConfig{Providers: []llm.LLMProvider{provider}, DefaultModel: "test/model", Tools: []RegisteredTool{echo}})
+			if err != nil {
+				t.Fatalf("NewAgent: %v", err)
+			}
+
+			// when the Agent runs
+			stream, err := a.Prompt(context.Background(), NewText("user", "go"), PromptOpts{})
+			if err != nil {
+				t.Fatalf("Prompt: %v", err)
+			}
+			events, result := drain(t, stream)
+			if result.Err != nil {
+				t.Fatalf("result.Err = %v, want nil", result.Err)
+			}
+
+			// then only the good call ran, if any may
+			if got := int(ran.Load()); got != tt.wantRuns {
+				t.Errorf("executed calls = %d, want %d", got, tt.wantRuns)
+			}
+			// and the events carry arguments that can be stored
+			for _, ev := range events {
+				if start, ok := ev.(ToolCallStartEvent); ok && !json.Valid(start.Args) {
+					t.Errorf("ToolCallStartEvent.Args = %q, want valid JSON", start.Args)
+				}
+			}
+			// and the model sees the call, and what came of it
+			req, ok := provider.requestForCall(2)
+			if !ok {
+				t.Fatal("no second request recorded")
+			}
+			var sawCall, sawResult bool
+			for _, m := range req.Messages {
+				switch c := m.Content.(type) {
+				case llm.ToolCallContent:
+					if c.CallID == "broken" {
+						sawCall = true
+						if string(c.Args) != "{}" {
+							t.Errorf("replayed arguments = %s, want {}", c.Args)
+						}
+					}
+				case llm.ToolResultContent:
+					if c.CallID == "broken" {
+						sawResult = true
+						if !c.IsError || !strings.Contains(c.Content, tt.wantResult) {
+							t.Errorf("result = %q (error %v), want an error with %q", c.Content, c.IsError, tt.wantResult)
+						}
+					}
+				}
+			}
+			if !sawCall || !sawResult {
+				t.Errorf("second request has the call: %v, its result: %v, want both", sawCall, sawResult)
+			}
+		})
+	}
+}
+
+// TestSlowConsumerGetsEveryMessageAndToolCall pins what a durable log is made
+// of: a consumer that takes longer than the drop timeout for each event still
+// gets every call, its one end, and the answer.
+func TestSlowConsumerGetsEveryMessageAndToolCall(t *testing.T) {
+	t.Parallel()
+
+	// given a turn with good and refused calls, and hardly any buffer
+	provider := &loopProvider{emit: func(call int, req llm.LLMRequest, events chan<- llm.LLMEvent) {
+		if call == 1 {
+			for i := range 4 {
+				events <- llm.ToolCallEndEvent{CallID: fmt.Sprintf("good-%d", i), ToolName: "echo", Args: echoArgs("hi")}
+				events <- llm.ToolCallEndEvent{CallID: fmt.Sprintf("broken-%d", i), ToolName: "echo", Args: json.RawMessage(`{"value": "cu`)}
+			}
+			events <- llm.MessageEndEvent{StopReason: llm.StopReasonToolUse}
+			return
+		}
+		events <- llm.TextDeltaEvent{Delta: "done"}
+		events <- llm.MessageEndEvent{StopReason: llm.StopReasonStop}
+	}}
+	echo := NewTool(Tool[echoParams]{Name: "echo", Description: "echo", Execute: func(context.Context, echoParams) (ToolResult, error) {
+		return ToolResult{Content: "echoed"}, nil
+	}})
+	a, err := NewAgent(AgentConfig{Providers: []llm.LLMProvider{provider}, DefaultModel: "test/model", Tools: []RegisteredTool{echo}, EventBufferSize: 1})
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+
+	// when its events are read slowly
+	stream, err := a.Prompt(context.Background(), NewText("user", "go"), PromptOpts{})
+	if err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	started, ended := map[string]int{}, map[string]int{}
+	var answers int
+	for ev := range stream.Events {
+		time.Sleep(130 * time.Millisecond)
+		switch e := ev.(type) {
+		case ToolCallStartEvent:
+			started[e.CallID]++
+		case ToolCallEndEvent:
+			ended[e.CallID]++
+		case ToolErrorEvent:
+			ended[e.CallID]++
+		case MessageEndEvent:
+			if e.Message.Text() == "done" {
+				answers++
+			}
+		}
+	}
+
+	// then nothing is missing, and nothing came twice
+	for i := range 4 {
+		for _, id := range []string{fmt.Sprintf("good-%d", i), fmt.Sprintf("broken-%d", i)} {
+			if started[id] != 1 || ended[id] != 1 {
+				t.Errorf("%s started %d times and ended %d times, want once each", id, started[id], ended[id])
+			}
+		}
+	}
+	if answers != 1 {
+		t.Errorf("answers = %d, want 1", answers)
+	}
+}
+
+// Empty arguments mean none, however a provider spells that.
+func TestEmptyToolArgumentsKeepTheCall(t *testing.T) {
+	t.Parallel()
+
+	provider := &loopProvider{emit: func(call int, req llm.LLMRequest, events chan<- llm.LLMEvent) {
+		if call == 1 {
+			events <- llm.ToolCallEndEvent{CallID: "c1", ToolName: "now", Args: json.RawMessage{}}
+			events <- llm.MessageEndEvent{StopReason: llm.StopReasonToolUse}
+			return
+		}
+		events <- llm.TextDeltaEvent{Delta: "done"}
+		events <- llm.MessageEndEvent{StopReason: llm.StopReasonStop}
+	}}
+	now := NewDynamicTool("now", "now", json.RawMessage(`{"type":"object"}`),
+		func(context.Context, string, json.RawMessage) (ToolResult, error) {
+			return ToolResult{Content: "noon"}, nil
+		})
+	a, err := NewAgent(AgentConfig{Providers: []llm.LLMProvider{provider}, DefaultModel: "test/model", Tools: []RegisteredTool{now}})
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+	stream, err := a.Prompt(context.Background(), NewText("user", "go"), PromptOpts{})
+	if err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	_, result := drain(t, stream)
+
+	var calls int
+	for _, m := range result.Messages {
+		if id, _, _, ok := m.ToolCall(); ok && id == "c1" {
+			calls++
+		}
+	}
+	if calls != 1 {
+		t.Errorf("transcript has the call %d times, want once", calls)
 	}
 }

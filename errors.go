@@ -7,12 +7,15 @@ var (
 	ErrPromptCancelled = errors.New("prompt cancelled by caller context")
 	ErrAgentStopped    = errors.New("prompt stopped by caller")
 	// ErrToolLeaked is reserved (ADR-0004); not returned — the leak terminal error is the cancellation cause, ToolLeakEvent is the per-call signal.
-	ErrToolLeaked      = errors.New("tool execution leaked goroutine")
-	ErrToolNotFound    = errors.New("tool not found")
-	ErrCompactFailed   = errors.New("compaction failed")
-	ErrInvalidModel    = errors.New("invalid model")
-	ErrInvalidModelRef = errors.New("invalid model reference")
-	ErrAgentBusy       = errors.New("agent is busy")
+	ErrToolLeaked   = errors.New("tool execution leaked goroutine")
+	ErrToolNotFound = errors.New("tool not found")
+	// ErrInvalidToolArguments fails a call whose arguments aren't JSON, such as
+	// ones that were cut off. Its text is what the model gets to read.
+	ErrInvalidToolArguments = errors.New("tool call was not executed: its arguments are not valid JSON and may have been cut off; re-issue the tool call with complete arguments")
+	ErrCompactFailed        = errors.New("compaction failed")
+	ErrInvalidModel         = errors.New("invalid model")
+	ErrInvalidModelRef      = errors.New("invalid model reference")
+	ErrAgentBusy            = errors.New("agent is busy")
 
 	// ErrNoPromptInFlight is returned by Steer and FollowUp when no prompt
 	// is currently in flight. It is also the cancel cause of the idle context
