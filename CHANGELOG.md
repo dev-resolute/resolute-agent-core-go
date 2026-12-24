@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.14.1] - 2026-12-24
+
+### Fixed
+
+- **A tool call with arguments that aren't valid JSON fails on its own.**
+  Providers may pass on arguments that were cut off. Such a call is no longer
+  executed, and gets an error result with `ErrInvalidToolArguments`, so the
+  model can re-issue it. `ToolCallStartEvent` and the transcript carry `{}` in
+  place of the arguments. Before, the transcript lost the call but kept its
+  result, also after a `length` stop, and consumers that marshal the event's
+  arguments failed. Such a call no longer reaches `BeforeToolCall`, the tool or
+  `AfterToolCall`.
+- **A slow consumer no longer misses tool calls or messages.** Like turn
+  events, `ToolCallStartEvent`, `ToolCallEndEvent`, `ToolErrorEvent`,
+  `MessageEndEvent`, `SteerInjectedEvent` and `FollowUpInjectedEvent` now wait
+  for the consumer instead of being dropped after 100 ms. Consumers must read
+  the stream to its end, as turn events already required.
+
 ## [0.13.1] - 2026-10-14
 
 ### Changed

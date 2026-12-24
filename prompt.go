@@ -170,9 +170,12 @@ func (r *promptRun) emit(ev AgentEvent) {
 	default:
 	}
 	switch ev.(type) {
-	case TurnStartEvent, TurnEndEvent:
-		// Turn lifecycle is durable execution truth for downstream consumers.
-		// Wait for a blocked consumer rather than dropping an unmatched half.
+	case TurnStartEvent, TurnEndEvent,
+		ToolCallStartEvent, ToolCallEndEvent, ToolErrorEvent,
+		MessageEndEvent, SteerInjectedEvent, FollowUpInjectedEvent:
+		// Turns, tool calls and whole messages are durable execution truth for
+		// downstream consumers. Wait for a blocked consumer rather than dropping
+		// an unmatched half.
 		r.events <- ev
 		return
 	default:
@@ -560,7 +563,7 @@ func (r *promptRun) runOneTurn(ctx context.Context) (bool, error) {
 				Args:             e.Args,
 				ThoughtSignature: e.ThoughtSignature,
 			})
-			r.emit(ToolCallStartEvent{CallID: e.CallID, ToolName: e.ToolName, Args: e.Args, ThoughtSignature: e.ThoughtSignature})
+			r.emit(ToolCallStartEvent{CallID: e.CallID, ToolName: e.ToolName, Args: storableArgs(e.Args), ThoughtSignature: e.ThoughtSignature})
 		case llm.LLMErrorEvent:
 			if e.Transient {
 				r.emit(LLMErrorEvent{Error: e.Error, Transient: true})
@@ -607,7 +610,7 @@ func (r *promptRun) runOneTurn(ctx context.Context) (bool, error) {
 		turnMessages = append(turnMessages, NewTextWithSignature("assistant", assistantText.String(), textThoughtSignature))
 	}
 	for _, tc := range toolCalls {
-		turnMessages = append(turnMessages, NewToolCallWithSignature("assistant", tc.CallID, tc.ToolName, tc.Args, tc.ThoughtSignature))
+		turnMessages = append(turnMessages, NewToolCallWithSignature("assistant", tc.CallID, tc.ToolName, storableArgs(tc.Args), tc.ThoughtSignature))
 	}
 	// Exactly one message per turn carries the turn's provider usage: the last
 	// assistant message produced (upstream attaches usage per response; our
@@ -644,6 +647,25 @@ func (r *promptRun) runOneTurn(ctx context.Context) (bool, error) {
 	return hadToolCalls, nil
 }
 
+// hasInvalidArgs reports whether a provider passed on arguments that aren't
+// JSON. No arguments at all are fine.
+func hasInvalidArgs(args json.RawMessage) bool {
+	return len(args) > 0 && !json.Valid(args)
+}
+
+// storableArgs replaces arguments that can't be marshalled, so that the call
+// stays in the transcript. Without it, the model would get a result for a call
+// it never made.
+func storableArgs(args json.RawMessage) json.RawMessage {
+	if len(args) == 0 {
+		return nil
+	}
+	if hasInvalidArgs(args) {
+		return json.RawMessage(`{}`)
+	}
+	return args
+}
+
 // failTruncatedToolCalls synthesizes an error result for every tool call in a
 // length-truncated assistant message instead of executing it. Streamed
 // arguments can parse yet be silently incomplete, so none are safe to run;
@@ -664,7 +686,7 @@ func (r *promptRun) failTruncatedToolCalls(ctx context.Context, calls []llm.Tool
 
 // preparedCall is the outcome of preflighting one tool call. When immediate is
 // true the call is not executed and err carries the per-call failure (unknown
-// tool or BeforeToolCall rejection); otherwise tool and args are ready to run.
+// tool, invalid arguments or BeforeToolCall rejection); otherwise tool and args are ready to run.
 type preparedCall struct {
 	callID    string
 	name      string
@@ -880,14 +902,19 @@ func (r *promptRun) executeTools(ctx context.Context, toolCalls []llm.ToolCallCo
 }
 
 // prepareToolCall resolves a tool call's handler and runs the BeforeToolCall
-// hook. A missing tool or a hook rejection returns an immediate failure (its
-// ToolErrorEvent already emitted); otherwise the returned preparedCall is ready
-// to execute.
+// hook. A missing tool, invalid arguments or a hook rejection returns an
+// immediate failure (its ToolErrorEvent already emitted); otherwise the returned
+// preparedCall is ready to execute.
 func (r *promptRun) prepareToolCall(ctx context.Context, tc llm.ToolCallContent, tools []RegisteredTool) preparedCall {
 	tool, ok := findTool(tools, tc.ToolName)
 	if !ok {
 		r.emit(ToolErrorEvent{CallID: tc.CallID, ToolName: tc.ToolName, Error: ErrToolNotFound})
 		return preparedCall{callID: tc.CallID, name: tc.ToolName, immediate: true, err: ErrToolNotFound}
+	}
+
+	if hasInvalidArgs(tc.Args) {
+		r.emit(ToolErrorEvent{CallID: tc.CallID, ToolName: tc.ToolName, Error: ErrInvalidToolArguments})
+		return preparedCall{callID: tc.CallID, name: tc.ToolName, immediate: true, err: ErrInvalidToolArguments}
 	}
 
 	args := tc.Args

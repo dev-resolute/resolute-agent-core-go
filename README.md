@@ -35,7 +35,7 @@ for ev := range stream.Events {
 result := <-stream.Done
 
 // Reconfigure mid-conversation; takes effect on the next prompt's turn.
-agent.SetModel("gemini/gemini-2.5-flash")
+agent.SetModel("gemini/gemini-3.8-flash")
 ```
 
 ## Testing

@@ -6,7 +6,7 @@
 // Usage:
 //
 //	MODEL=xai/grok-3-mini XAI_API_KEY=… go run ./examples/providers
-//	GEMINI_API_KEY=… go run ./examples/providers   # defaults to gemini/gemini-2.5-flash
+//	GEMINI_API_KEY=… go run ./examples/providers   # defaults to gemini/gemini-3.8-flash
 package main
 
 import (
@@ -33,7 +33,7 @@ func main() {
 
 	model := os.Getenv("MODEL")
 	if model == "" {
-		model = "gemini/gemini-2.5-flash"
+		model = "gemini/gemini-3.8-flash"
 	}
 
 	agent, err := pi.NewAgent(pi.AgentConfig{

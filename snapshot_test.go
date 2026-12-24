@@ -10,7 +10,7 @@ import (
 func TestTurnSnapshotSettersAndIsolation(t *testing.T) {
 	// Pure-logic test: the snapshot module sources no provider responses, so it
 	// runs hermetically without a provider or API key.
-	agent, err := NewAgent(AgentConfig{DefaultModel: "gemini/gemini-2.5-flash"})
+	agent, err := NewAgent(AgentConfig{DefaultModel: "gemini/gemini-3.8-flash"})
 	if err != nil {
 		t.Fatalf("NewAgent: %v", err)
 	}
@@ -34,8 +34,8 @@ func TestTurnSnapshotSettersAndIsolation(t *testing.T) {
 
 	// then: the in-flight snapshot is unaffected by the later setters
 	t.Run("in-flight snapshot unchanged", func(t *testing.T) {
-		if before.model != "gemini/gemini-2.5-flash" {
-			t.Errorf("before.model = %q, want %q", before.model, "gemini/gemini-2.5-flash")
+		if before.model != "gemini/gemini-3.8-flash" {
+			t.Errorf("before.model = %q, want %q", before.model, "gemini/gemini-3.8-flash")
 		}
 		if before.thinkingLevel != llm.ThinkingOff {
 			t.Errorf("before.thinkingLevel = %v, want ThinkingOff", before.thinkingLevel)
