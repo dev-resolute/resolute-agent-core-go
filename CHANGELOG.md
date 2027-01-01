@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.15.0] - 2027-01-01
+
+### Added
+
+- **The thinking control a turn's provider was sent.** `MessageEndEvent` and
+  `TurnEndEvent` carry `ThinkingSent`, as the provider reports it: a level
+  (`low`), a token budget (`4000 tokens`) or a switch (`on`, `off`). It can
+  differ from the level the Agent asks for, which a provider fits to the
+  model. It is empty when the request carried none or the call failed.
+
+### Changed
+
+- Requires `resolute-llm-go` v0.17.0.
+
 ## [0.14.1] - 2026-12-24
 
 ### Fixed

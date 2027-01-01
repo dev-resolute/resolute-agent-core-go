@@ -67,16 +67,18 @@ func TestTurnEndCarriesLosslessUsageAndStopReason(t *testing.T) {
 		wantErr        bool
 		wantMessageEnd bool
 		wantStop       llm.StopReason
+		wantThinking   string
 	}{
 		{
 			name: "completed text message",
 			emit: func(events chan<- llm.LLMEvent) {
 				events <- llm.TextDeltaEvent{Delta: "answer"}
 				events <- llm.UsageEvent(wantUsageEvent(wantUsage))
-				events <- llm.MessageEndEvent{StopReason: llm.StopReasonStop}
+				events <- llm.MessageEndEvent{StopReason: llm.StopReasonStop, ThinkingSent: "low"}
 			},
 			wantMessageEnd: true,
 			wantStop:       llm.StopReasonStop,
+			wantThinking:   "low",
 		},
 		{
 			name: "empty completed message retains usage",
@@ -136,6 +138,10 @@ func TestTurnEndCarriesLosslessUsageAndStopReason(t *testing.T) {
 				t.Errorf("TurnEndEvent metadata = {%q %q %q}, want {test model %q}", turnEnd.Provider, turnEnd.Model, turnEnd.StopReason, tt.wantStop)
 			}
 
+			if turnEnd.ThinkingSent != tt.wantThinking {
+				t.Errorf("TurnEndEvent.ThinkingSent = %q, want %q", turnEnd.ThinkingSent, tt.wantThinking)
+			}
+
 			wantMessageEnds := 0
 			if tt.wantMessageEnd {
 				wantMessageEnds = 1
@@ -150,6 +156,9 @@ func TestTurnEndCarriesLosslessUsageAndStopReason(t *testing.T) {
 				}
 				if messageEnd.Provider != "test" || messageEnd.Model != "model" || messageEnd.StopReason != tt.wantStop {
 					t.Errorf("MessageEndEvent metadata = {%q %q %q}, want {test model %q}", messageEnd.Provider, messageEnd.Model, messageEnd.StopReason, tt.wantStop)
+				}
+				if messageEnd.ThinkingSent != tt.wantThinking {
+					t.Errorf("MessageEndEvent.ThinkingSent = %q, want %q", messageEnd.ThinkingSent, tt.wantThinking)
 				}
 			}
 		})

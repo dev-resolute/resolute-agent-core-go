@@ -32,6 +32,9 @@ type MessageEndEvent struct {
 	Provider   string
 	Model      string
 	StopReason llm.StopReason
+	// ThinkingSent is llm.MessageEndEvent.ThinkingSent: the thinking control
+	// the provider was sent, which can differ from the level asked for.
+	ThinkingSent string
 }
 
 func (MessageEndEvent) isAgentEvent() {}
@@ -48,6 +51,9 @@ type TurnEndEvent struct {
 	Provider   string
 	Model      string
 	StopReason llm.StopReason
+	// ThinkingSent is that of the turn's MessageEndEvent; empty when the
+	// turn's provider call failed.
+	ThinkingSent string
 }
 
 func (TurnEndEvent) isAgentEvent() {}
