@@ -412,6 +412,7 @@ func (r *promptRun) runOneTurn(ctx context.Context) (bool, error) {
 	var err error
 	var turnUsage *Usage
 	var stopReason llm.StopReason
+	var thinkingSent string
 	turnEnded := false
 	endTurn := func() {
 		if turnEnded {
@@ -420,6 +421,7 @@ func (r *promptRun) runOneTurn(ctx context.Context) (bool, error) {
 		turnEnded = true
 		r.emit(TurnEndEvent{
 			Turn: turn, Usage: turnUsage, Provider: providerName, Model: modelID, StopReason: stopReason,
+			ThinkingSent: thinkingSent,
 		})
 	}
 	// Install the finalizer before start delivery and every failure seam,
@@ -587,12 +589,13 @@ func (r *promptRun) runOneTurn(ctx context.Context) (bool, error) {
 				OutputTokens: e.OutputTokens, ThinkingTokens: e.ThinkingTokens, PromptTokens: e.PromptTokens,
 			}
 		case llm.MessageEndEvent:
-			stopReason = e.StopReason
+			stopReason, thinkingSent = e.StopReason, e.ThinkingSent
 			if assistantText.Len() > 0 || len(textThoughtSignature) > 0 {
 				assistantMsg = NewTextWithSignature("assistant", assistantText.String(), textThoughtSignature)
 			}
 			r.emit(MessageEndEvent{
 				Message: assistantMsg, Usage: turnUsage, Provider: provider.Name(), Model: modelID, StopReason: stopReason,
+				ThinkingSent: thinkingSent,
 			})
 		}
 	}
